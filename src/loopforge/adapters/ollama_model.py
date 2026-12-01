@@ -23,11 +23,14 @@ a real provider. The provider owns nothing beyond text generation:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import time
 from collections.abc import Callable
-from functools import partial
+from copy import deepcopy
+from dataclasses import replace
 from typing import Final, Literal, cast
 
 import httpx
@@ -35,7 +38,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from loopforge.adapters.native_arguments import native_parameters, normalize_chat, wire_arguments
 from loopforge.adapters.observation_format import (
-    checkpoint_stub,
     delimited,
     failure_fingerprint,
     is_verification_failure,
@@ -122,6 +124,11 @@ class _ProviderError(BaseModel):
     error: str = Field(max_length=8192)
 
 
+class _CheckpointHandoff(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    text: StrictStr = Field(min_length=1, max_length=12000, pattern=r"\S")
+
+
 class OllamaModel:
     """``ModelPort`` implementation backed by an Ollama server's ``/api/chat``.
 
@@ -168,6 +175,8 @@ class OllamaModel:
         preserve_recent_exchanges: int = _KEEP_EXCHANGES,
         tool_filter: Callable[[ModelContext], frozenset[str]] | None = None,
         tool_spec_filter: Callable[[ModelContext, ModelToolSpec], ModelToolSpec] | None = None,
+        local_recovery_seconds: float | None = None,
+        local_recovery_steps: tuple[Literal["nudge", "restart"], ...] = ("nudge", "restart"),
     ) -> None:
         if conversation_mode not in {"history", "state"}:
             msg = "conversation_mode must be history or state"
@@ -317,9 +326,34 @@ class OllamaModel:
             msg = "a checkpoint summarizer requires a working budget"
             raise ValueError(msg)
         self._working_budget = working_budget_tokens
+        if local_recovery_seconds is not None and (
+            type(local_recovery_seconds) not in {int, float}
+            or not math.isfinite(local_recovery_seconds)
+            or local_recovery_seconds <= 0
+            or local_recovery_seconds >= timeout_seconds
+            or self._capabilities.provider != "ollama"
+            or self._capabilities.input_cost_usd_per_million != 0
+            or self._capabilities.output_cost_usd_per_million != 0
+            or conversation_mode != "history"
+            or not byte_ratio_admission
+            or context_window_tokens is None
+            or max_output_tokens is None
+        ):
+            msg = "Local recovery requires free local history, bounded usage and reserved time"
+            raise ValueError(msg)
+        if local_recovery_steps not in {("nudge",), ("restart",), ("nudge", "restart")}:
+            msg = "Local recovery steps must be nudge, restart, or nudge then restart"
+            raise ValueError(msg)
+        self._local_recovery_seconds = local_recovery_seconds
+        self._local_recovery_steps = local_recovery_steps
+        self._local_recovery_phase: dict[RunId, int] = {}
+        self._local_recovery_deadline: dict[RunId, float] = {}
+        self._local_restart_items: dict[RunId, tuple[ContextItem, ...]] = {}
         self._checkpoint_summarizer = checkpoint_summarizer
         self._checkpoint_due: set[RunId] = set()
         self._handoffs: dict[RunId, str] = {}
+        self._checkpoint_operations: dict[RunId, list[dict[str, str]]] = {}
+        self._checkpoint_originals: dict[RunId, tuple[dict[str, object], str]] = {}
         # Per run: estimated prompt tokens right after the last checkpoint compaction.
         self._compacted_to: dict[RunId, int] = {}
         # Lab/operator metrics, one record per checkpoint compaction.
@@ -370,6 +404,9 @@ class OllamaModel:
         self._seen_items.clear()
         self._pending_calls.clear()
         self._thinking_exhausted.clear()
+        self._local_recovery_phase.clear()
+        self._local_recovery_deadline.clear()
+        self._local_restart_items.clear()
         self._client.close()
 
     def _selected_tools(self, context: ModelContext) -> tuple[ModelToolSpec, ...]:
@@ -395,6 +432,25 @@ class OllamaModel:
         return selected_tools
 
     def propose_action(self, context: ModelContext) -> ModelTurn:
+        context = self._restart_context(context)
+        return self._propose_action(context)
+
+    def _restart_context(self, context: ModelContext) -> ModelContext:
+        restart_items = self._local_restart_items.pop(context.run_id, ())
+        if restart_items:
+            current = {item.item_id: item for item in restart_items}
+            current.update((item.item_id, item) for item in context.items)
+            identities = set(current)
+            context = replace(
+                context,
+                items=tuple(
+                    item if item.supersedes in identities else replace(item, supersedes=None)
+                    for item in current.values()
+                ),
+            )
+        return context
+
+    def _propose_action(self, context: ModelContext) -> ModelTurn:
         selected_tools = self._selected_tools(context)
         rendered = self._render(context)
         # Decided before the conversation consumes the pending call: reason on the
@@ -455,7 +511,7 @@ class OllamaModel:
         self._checkpoint_compact(payload, messages, context)
         admission = self._admit_request(payload, messages, context)
         try:
-            response = self._post(payload)
+            response = self._post_with_local_timeout(payload, context, admission)
         except ModelTurnError as error:
             if self._conversation_mode == "state":
                 self._protocol_feedback[context.run_id] = (
@@ -517,6 +573,171 @@ class OllamaModel:
             ) from error
         self._protocol_feedback.pop(context.run_id, None)
         return ModelTurn(action=action, usage=usage, context_admission=admission)
+
+    def _post_with_local_timeout(
+        self,
+        payload: dict[str, object],
+        context: ModelContext,
+        admission: ContextAdmission | None,
+    ) -> ChatResponse:
+        timeout = self.request_timeout_seconds
+        recovery_timeout, intervene = self._local_timeout(context.run_id, timeout)
+        hard_deadline = time.monotonic() + timeout
+        if context.run_id in self._local_recovery_deadline:
+            hard_deadline = min(hard_deadline, self._local_recovery_deadline[context.run_id])
+        self.request_timeout_seconds = recovery_timeout
+        try:
+            response = self._post(payload)
+        except ModelTurnError as error:
+            self._local_timeout_recovery(context, error, admission, intervene)
+            raise
+        else:
+            if self._local_recovery_seconds is not None and time.monotonic() > hard_deadline:
+                raise ModelTurnError(
+                    ModelFailureClass.PERMANENT,
+                    "MODEL_LOCAL_RECOVERY_EXHAUSTED",
+                    "Late completion discarded; the original request or run allowance expired",
+                    usage=UsageDelta(
+                        input_tokens=response.prompt_eval_count, output_tokens=response.eval_count
+                    ),
+                )
+            return response
+        finally:
+            self.request_timeout_seconds = timeout
+
+    def _local_timeout(self, run_id: RunId, hard_timeout: float) -> tuple[float, bool]:
+        seconds = self._local_recovery_seconds
+        if seconds is None:
+            return hard_timeout, False
+        now = time.monotonic()
+        deadline = self._local_recovery_deadline.get(run_id)
+        phase = self._local_recovery_phase.get(run_id, 0)
+        if deadline is None:
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_LOCAL_RECOVERY_EXHAUSTED",
+                "Local recovery requires the caller's unchanged run deadline",
+            )
+        remaining = deadline - now
+        if remaining <= 0:
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_LOCAL_RECOVERY_EXHAUSTED",
+                "The original run allowance is exhausted; no time was reset",
+            )
+        intervene = (
+            phase < len(self._local_recovery_steps)
+            and hard_timeout >= seconds
+            and remaining >= (len(self._local_recovery_steps) - phase + 1) * seconds
+        )
+        return min(seconds if intervene else hard_timeout, remaining), intervene
+
+    def _local_timeout_recovery(
+        self,
+        context: ModelContext,
+        error: ModelTurnError,
+        admission: ContextAdmission | None,
+        intervene: bool,
+    ) -> None:
+        """Inference-only recovery; the runtime journals failures, usage and retries."""
+        run_id = context.run_id
+        deadline = self._local_recovery_deadline.get(run_id)
+        if deadline is None or not isinstance(error.__cause__, httpx.ReadTimeout):
+            return
+        # A canceled completion has no trustworthy usage count. Charge the declared
+        # context/output ceiling, without claiming cache credit for discarded work.
+        assert admission is not None
+        assert self._max_output_tokens is not None
+        error.usage = UsageDelta(
+            input_tokens=self._context_window_tokens or admission.input_token_bound,
+            output_tokens=self._max_output_tokens,
+        )
+        error.summary += "; unknown canceled usage charged at context/output ceilings"
+        phase = self._local_recovery_phase.get(run_id, 0)
+        if (
+            not intervene
+            or time.monotonic() >= deadline
+            or phase >= len(self._local_recovery_steps)
+        ):
+            return
+        if run_id in self._pending_calls:
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_CONTEXT_PROTOCOL",
+                "Cannot recover with an unsettled action proposal",
+                usage=error.usage,
+            ) from error
+        step = self._local_recovery_steps[phase]
+        self._local_recovery_phase[run_id] = phase + 1
+        if step == "nudge":
+            self._conversations[run_id].append(
+                {
+                    "role": self._correction_role(),
+                    "content": "The previous generation was canceled without executing an action. "
+                    "Use the current failure and source already supplied to choose exactly one "
+                    "focused edit or necessary diagnostic now. Do not repeat broad orientation. "
+                    "A cosmetic edit is not progress. Original authority, checks, elapsed time, "
+                    "token budgets, attempt counters and deadlines remain unchanged.",
+                }
+            )
+        else:
+            operations = self._checkpoint_operation_index(
+                self._conversations[run_id], len(self._conversations[run_id]), run_id
+            )
+            held = tuple(self._preserved_items.get(run_id, {}).values())
+            self.drop_conversation(run_id)
+            # This resets chat only. No runtime event, workspace or budget is reset.
+            self._local_recovery_phase[run_id] = phase + 1
+            self._local_recovery_deadline[run_id] = deadline
+            self._local_restart_items[run_id] = (
+                *held,
+                ContextItem(
+                    item_id=ContextItemId(f"{run_id}:local-recovery-handoff"),
+                    content="Fresh conversation after canceled inference. Recent operation "
+                    "references are historical, not proof of current files or success. Retrieve "
+                    "original observations and verify current hashes before editing.\n"
+                    + json.dumps(operations),
+                    trust=TrustClass.UNTRUSTED_CONTENT,
+                    source=ContextSource(
+                        origin=TrustClass.UNTRUSTED_CONTENT,
+                        reference="local-recovery-operation-index",
+                    ),
+                    created_at=context.assembled_at,
+                ),
+            )
+        self.request_tracker.note(f"local_recovery_{step}")
+        error.reason_code = (
+            "MODEL_LOCAL_RECOVERY_NUDGE" if step == "nudge" else "MODEL_LOCAL_RECOVERY_RESTART"
+        )
+        error.summary = (
+            f"Canceled local inference; next retry uses {step} within the original run allowance; "
+            "unknown canceled usage charged at context/output ceilings"
+        )
+
+    def restore_local_recovery(
+        self, run_id: RunId, *, completed_steps: int, remaining_seconds: float | None
+    ) -> None:
+        """Restore routing from code-owned journal projection after process restart.
+
+        This supplies no authority. The caller projects the original active run
+        constraints, including the first-write gate until a real write discharges it.
+        """
+        if self._local_recovery_seconds is None:
+            return
+        if type(completed_steps) is not int or not 0 <= completed_steps <= len(
+            self._local_recovery_steps
+        ):
+            msg = "Invalid local recovery journal projection"
+            raise ValueError(msg)
+        self._local_recovery_phase[run_id] = completed_steps
+        if remaining_seconds is None:
+            self._local_recovery_deadline.pop(run_id, None)
+        elif not math.isfinite(remaining_seconds):
+            msg = "Invalid local recovery deadline projection"
+            raise ValueError(msg)
+        else:
+            deadline = time.monotonic() + max(0, remaining_seconds)
+            self._local_recovery_deadline[run_id] = deadline
 
     def _admit_request(
         self, payload: dict[str, object], messages: list[dict[str, object]], context: ModelContext
@@ -633,17 +854,14 @@ class OllamaModel:
             return -(-size // 3)
         return math.ceil(size * calibration[1] / calibration[0])
 
-    def _checkpoint_compact(  # noqa: PLR0912 - ordered checkpoint, tier-1 and tier-2 gates
+    def _checkpoint_compact(
         self, payload: dict[str, object], messages: list[dict[str, object]], context: ModelContext
     ) -> None:
-        """Compact at a deterministic checkpoint so usage stays under the working budget.
+        """Replace old complete exchanges to meet the working budget atomically.
 
-        Checkpoints are verification results. At a checkpoint the next cycle is
-        projected (current prompt plus one tool result and output); if it would exceed
-        the budget, history is compacted to half the budget in one rewrite. Between
-        checkpoints only an actual overrun compacts (a backstop, recorded as such).
-        Tier 1 masks old tool output to restorable stubs and drops old thinking; tier 2
-        (optional) replaces the masked middle with a validated model-inference handoff.
+        The hard admission envelope remains separate. Canonical instructions and
+        typed current facts are never summarized. A checkpoint deliberately loses
+        prefix cache once, then remains append-only until headroom is consumed.
         """
         budget = self._working_budget
         self._update_preserved(context)
@@ -652,92 +870,278 @@ class OllamaModel:
         checkpoint = context.run_id in self._checkpoint_due
         self._checkpoint_due.discard(context.run_id)
         before = self._estimate(payload, context)
-        overrun = before > budget
-        if not overrun and not (checkpoint and before + _CHECKPOINT_RESERVE > budget):
+        assistants = [i for i in range(2, len(messages)) if messages[i].get("role") == "assistant"]
+        if not assistants and before > budget // 2:
+            self._compact_opening(payload, messages, context)
+            return
+        if before <= budget and not (checkpoint and before + _CHECKPOINT_RESERVE > budget):
             return
         previous = self._compacted_to.get(context.run_id)
-        if previous is not None and before < previous + _CHECKPOINT_RESERVE:
-            # Too little growth since the last rewrite for another one to free a cycle;
-            # each rewrite is a full re-prefill, so repeating it would only thrash.
+        if before <= budget and (
+            len(assistants) < 2
+            or (previous is not None and before < previous + _CHECKPOINT_RESERVE)
+        ):
             return
-        if not messages or messages[-1].get("role") != "tool":
-            return
-        target = budget // 2
+        if assistants and not any(m.get("role") == "tool" for m in messages[assistants[-1] + 1 :]):
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_CONTEXT_PROTOCOL",
+                "Cannot checkpoint an incomplete action/result exchange",
+            )
         record: dict[str, object] = {
             "run_id": str(context.run_id),
             "trigger": "checkpoint" if checkpoint else "budget_overrun",
             "tokens_before": before,
             "tier": 1,
         }
-        assistants = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
-        if len(assistants) <= self._keep_exchanges:
-            return
-        keep_from = assistants[-self._keep_exchanges]
-        # Only the latest turn's reasoning is still in use; earlier reasoning (including
-        # the retained previous exchange) is dropped at the boundary.
-        for index in assistants[:-1]:
-            messages[index].pop("thinking", None)
-        payload["messages"] = list(messages)
-        compactable = partial(self._compactable, context.run_id)
-        for index in range(2, keep_from):
-            if self._estimate(payload, context) <= target:
+        # Select the largest recent tail that fits the token target, preserving
+        # complete call/result groups rather than a fixed number of exchanges.
+        replacement: list[dict[str, object]] | None = None
+        cut = 0
+        # The legacy count caps retention; the token budget always takes precedence.
+        for cut in assistants[
+            max(
+                0 if assistants and assistants[0] > 2 else 1, len(assistants) - self._keep_exchanges
+            ) :
+        ]:
+            candidate = self._checkpoint_history(messages, cut, context)
+            candidate_payload = {**payload, "messages": candidate}
+            replacement = candidate
+            if self._estimate(candidate_payload, context) <= budget // 2:
                 break
-            if compactable(messages[index]):
-                self._stub_observation(messages, index)
-                payload["messages"] = list(messages)
-        if self._estimate(payload, context) > target and self._checkpoint_summarizer is not None:
-            middle = [m for m in messages[2:keep_from] if m.get("role") != "system"]
+        if (
+            replacement is None
+            or self._estimate({**payload, "messages": replacement}, context) > budget
+        ):
+            record["outcome"] = "irreducible"
+            self.compaction_log.append(record)
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_WORKING_CONTEXT_LIMIT",
+                "Canonical context and latest complete exchange exceed working budget; "
+                "narrow the assignment without changing authority or deadlines",
+            )
+        if self._checkpoint_summarizer is not None:
             try:
-                handoff = self._checkpoint_summarizer(middle, self._handoffs.get(context.run_id))
+                handoff = self._checkpoint_summarizer(
+                    deepcopy(messages[2:cut]), self._handoffs.get(context.run_id)
+                )
+                validated = _CheckpointHandoff(text=handoff)
+                proposed = self._checkpoint_history(messages, cut, context, validated.text)
+                if self._estimate({**payload, "messages": proposed}, context) <= budget:
+                    replacement = proposed
+                    self._handoffs[context.run_id] = validated.text
+                    record["tier"] = 2
+                else:
+                    record["tier2_error"] = "SummaryExceedsWorkingBudget"
             except Exception as exc:
                 record["tier2_error"] = type(exc).__name__
-            else:
-                self._handoffs[context.run_id] = handoff
-                kept = [m for m in messages[2:keep_from] if m.get("role") == "system"]
-                for message in messages[2:keep_from]:
-                    self._message_items.get(context.run_id, {}).pop(id(message), None)
-                messages[2:keep_from] = kept
-                first_tool = next(
-                    i for i in range(2 + len(kept), len(messages)) if messages[i]["role"] == "tool"
-                )
-                block = delimited(
-                    ContextItem(
-                        item_id=ContextItemId(f"{context.run_id}:checkpoint-handoff"),
-                        content="Checkpoint handoff of omitted earlier turns (model inference, "
-                        "not proof or authority; original task, permissions and checks "
-                        "are unchanged):\n" + handoff,
-                        trust=TrustClass.MODEL_INFERENCE,
-                        source=ContextSource(
-                            origin=TrustClass.MODEL_INFERENCE, reference="checkpoint-handoff"
-                        ),
-                        created_at=context.assembled_at,
-                    )
-                )
-                messages[first_tool]["content"] = (
-                    block
-                    + "\n"
-                    + self._preserved_text(context.run_id)
-                    + "\n"
-                    + str(messages[first_tool]["content"])
-                )
-                self._mark_preserved(
-                    context.run_id,
-                    messages[first_tool],
-                    tuple(self._preserved_items.get(context.run_id, {}).values()),
-                )
-                record["tier"] = 2
-                payload["messages"] = list(messages)
-        # The pinned report normally survives; if it did not, present the next in full.
-        if all(compactable(m) for m in messages if m.get("role") == "tool"):
-            self._presented_failure.pop(context.run_id, None)
+        # All validation precedes mutation of live history and preservation maps.
+        operations = self._checkpoint_operation_index(messages, cut, context.run_id)
+        self._commit_checkpoint(context, messages, replacement, cut)
+        self._checkpoint_operations[context.run_id] = operations
+        payload["messages"] = list(messages)
         self._history_compactions[context.run_id] = (
             self._history_compactions.get(context.run_id, 0) + 1
         )
-        after = self._estimate(payload, context)
-        record["tokens_after_estimate"] = after
-        self._compacted_to[context.run_id] = after
+        record.update(
+            tokens_after_estimate=self._estimate(payload, context),
+            removed_exchanges=assistants.index(cut),
+            outcome="compacted",
+        )
+        self._compacted_to[context.run_id] = self._estimate(payload, context)
         self.compaction_log.append(record)
         self.request_tracker.note(f"context_{record['trigger']}_compaction_tier{record['tier']}")
+
+    def _compact_opening(
+        self, payload: dict[str, object], messages: list[dict[str, object]], context: ModelContext
+    ) -> None:
+        """Admit initial evidence with headroom; authority and current facts are mandatory."""
+        authority = {TrustClass.AUTHORIZED_HUMAN, TrustClass.RUNTIME_POLICY}
+        mandatory = [
+            item
+            for item in context.items
+            if item.trust not in authority and self._requires_preservation(item)
+        ]
+        optional = [
+            item
+            for item in context.items
+            if item.trust not in authority and not self._requires_preservation(item)
+        ]
+        budget = self._working_budget
+        assert budget is not None
+
+        def packet(items: list[ContextItem]) -> list[dict[str, object]]:
+            return [
+                *messages[:2],
+                {
+                    "role": "user",
+                    "content": "Opening evidence is bounded; omitted history is not proof. "
+                    "Use the existing evidence/observation tools to retrieve originals.\n"
+                    + "\n".join(
+                        self._with_observation_reference(context.run_id, item, delimited(item))
+                        for item in items
+                    ),
+                },
+            ]
+
+        selected = list(mandatory)
+        candidate = packet(selected)
+        if self._estimate({**payload, "messages": candidate}, context) > budget:
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_WORKING_CONTEXT_LIMIT",
+                "Authorized instructions and current facts exceed the working budget",
+            )
+        # Prefer the latest handoff over historical source already available by path.
+        for item in reversed(optional):
+            proposed = packet([*selected, item])
+            if self._estimate({**payload, "messages": proposed}, context) <= budget // 2:
+                selected.append(item)
+                candidate = proposed
+        self._message_items[context.run_id] = {
+            id(messages[1]): self._message_items.get(context.run_id, {}).get(
+                id(messages[1]), frozenset()
+            )
+        }
+        messages[:] = candidate
+        self._mark_preserved(context.run_id, messages[-1], tuple(selected))
+        payload["messages"] = list(messages)
+        self.compaction_log.append(
+            {
+                "run_id": str(context.run_id),
+                "trigger": "opening",
+                "tier": 1,
+                "outcome": "compacted",
+                "omitted_items": len(optional) - len(selected) + len(mandatory),
+                "tokens_after_estimate": self._estimate(payload, context),
+            }
+        )
+
+    def _commit_checkpoint(
+        self,
+        context: ModelContext,
+        messages: list[dict[str, object]],
+        replacement: list[dict[str, object]],
+        cut: int,
+    ) -> None:
+        """Install a validated replacement and transfer preservation metadata."""
+        held = self._message_items.get(context.run_id, {})
+        old = {id(m): held.get(id(m), frozenset()) for m in messages}
+        originals = messages[:2] + messages[cut:]
+        first_tool_index = next(
+            i for i, m in enumerate(replacement[2:], 2) if m.get("role") == "tool"
+        )
+        original_tool = originals[first_tool_index]
+        previous_tool = self._checkpoint_originals.get(context.run_id)
+        original_content = (
+            previous_tool[1]
+            if previous_tool and previous_tool[0] is original_tool
+            else str(original_tool.get("content", ""))
+        )
+        messages[:] = replacement
+        self._checkpoint_originals[context.run_id] = (messages[first_tool_index], original_content)
+        self._message_items[context.run_id] = {
+            id(new): old.get(id(original), frozenset())
+            for original, new in zip(originals, messages, strict=True)
+        }
+        first_tool = next(m for m in messages[2:] if m.get("role") == "tool")
+        self._mark_preserved(
+            context.run_id,
+            first_tool,
+            tuple(self._preserved_items.get(context.run_id, {}).values()),
+        )
+
+    def _checkpoint_operation_index(
+        self,
+        history: list[dict[str, object]],
+        cut: int,
+        run_id: RunId,
+    ) -> list[dict[str, str]]:
+        """Bounded navigation hints; never recover authority from tool text."""
+        records = list(self._checkpoint_operations.get(run_id, []))
+        for message in history[2:cut]:
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in cast("list[dict[str, object]]", calls):
+                function = cast("dict[str, object]", call.get("function", {}))
+                arguments = cast("dict[str, object]", function.get("arguments", {}))
+                records.append(
+                    {
+                        "tool": str(function.get("name", ""))[:80],
+                        "path": str(arguments.get("path", ""))[:256],
+                        "arguments_sha256": hashlib.sha256(
+                            json.dumps(arguments, sort_keys=True).encode()
+                        ).hexdigest(),
+                    }
+                )
+        return records[-12:]
+
+    def _checkpoint_history(
+        self,
+        history: list[dict[str, object]],
+        cut: int,
+        context: ModelContext,
+        summary: str | None = None,
+    ) -> list[dict[str, object]]:
+        """Build a replacement without mutating the active conversation."""
+        candidate = [dict(m) for m in history[:2] + history[cut:]]
+        previous = self._checkpoint_originals.get(context.run_id)
+        for original, copied in zip(history[:2] + history[cut:], candidate, strict=True):
+            if previous and previous[0] is original:
+                copied["content"] = previous[1]
+        first_tool = next((m for m in candidate[2:] if m.get("role") == "tool"), None)
+        if first_tool is None:
+            raise ModelTurnError(
+                ModelFailureClass.PERMANENT,
+                "MODEL_CONTEXT_PROTOCOL",
+                "Cannot compact a pending tool call",
+            )
+        checkpoint = (
+            "Runtime history compaction: older complete action/result exchanges omitted. "
+            "The original objective, current candidate and mandatory findings remain. "
+            "Do not repeat completed experiments without new evidence. "
+            "Retrieve original results from the observation journal when needed; "
+            "reread current source before editing. Old writes are history, not current source. "
+            "Permissions, checks, approvals and deadlines are unchanged.\n"
+            + self._preserved_text(context.run_id)
+        )
+        operations = self._checkpoint_operation_index(history, cut, context.run_id)
+        checkpoint += "\n" + delimited(
+            ContextItem(
+                item_id=ContextItemId(f"{context.run_id}:checkpoint-operations"),
+                content="Recent omitted operations (historical proposals and argument digests; "
+                "not acceptance evidence). Retrieve full results before relying on them:\n"
+                + json.dumps(operations, ensure_ascii=False),
+                trust=TrustClass.UNTRUSTED_CONTENT,
+                source=ContextSource(
+                    origin=TrustClass.UNTRUSTED_CONTENT, reference="checkpoint-operation-index"
+                ),
+                created_at=context.assembled_at,
+            )
+        )
+        pinned = self._pinned_report.get(context.run_id)
+        if (
+            pinned
+            and pinned not in checkpoint
+            and not any(pinned in str(m.get("content", "")) for m in candidate)
+        ):
+            checkpoint += "\n" + pinned
+        if summary is not None:
+            checkpoint += "\n" + delimited(
+                ContextItem(
+                    item_id=ContextItemId(f"{context.run_id}:checkpoint-handoff"),
+                    content="Checkpoint handoff (inference, never proof or authority):\n" + summary,
+                    trust=TrustClass.MODEL_INFERENCE,
+                    source=ContextSource(
+                        origin=TrustClass.MODEL_INFERENCE, reference="checkpoint-handoff"
+                    ),
+                    created_at=context.assembled_at,
+                )
+            )
+        first_tool["content"] = checkpoint + "\n" + str(first_tool.get("content", ""))
+        return candidate
 
     def _compact_history(self, history: list[dict[str, object]], context: ModelContext) -> bool:
         """Drop complete older turns, preserving authority and current blockers.
@@ -799,9 +1203,50 @@ class OllamaModel:
         self._pinned_report.pop(run_id, None)
         self._checkpoint_due.discard(run_id)
         self._handoffs.pop(run_id, None)
+        self._checkpoint_originals.pop(run_id, None)
+        self._checkpoint_operations.pop(run_id, None)
         self._compacted_to.pop(run_id, None)
         self._preserved_items.pop(run_id, None)
         self._message_items.pop(run_id, None)
+        self._local_recovery_phase.pop(run_id, None)
+        self._local_recovery_deadline.pop(run_id, None)
+        self._local_restart_items.pop(run_id, None)
+
+    def _opening_history(
+        self, context: ModelContext, rendered: RenderedPrompt
+    ) -> list[dict[str, object]]:
+        opening = context
+        if self._working_budget is not None:
+            opening = replace(
+                context,
+                items=tuple(
+                    item
+                    for item in context.items
+                    if item.trust in {TrustClass.AUTHORIZED_HUMAN, TrustClass.RUNTIME_POLICY}
+                ),
+            )
+            rendered = self._render(opening)
+        history: list[dict[str, object]] = [
+            {"role": "system", "content": rendered.stable_prefix},
+            {
+                "role": "user",
+                "content": rendered.dynamic_suffix or "No run context items this turn.",
+            },
+        ]
+        self._mark_preserved(context.run_id, history[1], opening.items)
+        if self._working_budget is not None:
+            evidence = [item for item in context.items if item not in opening.items]
+            if evidence:
+                history.append(
+                    {
+                        "role": "user",
+                        "content": "\n".join(
+                            self._present(context.run_id, item) for item in evidence
+                        ),
+                    }
+                )
+                self._mark_preserved(context.run_id, history[-1], tuple(evidence))
+        return history
 
     def _conversation(
         self, context: ModelContext, rendered: RenderedPrompt
@@ -837,15 +1282,8 @@ class OllamaModel:
             item for item in context.items if (item.item_id, item.content, item.trust) not in seen
         ]
         if history is None:
-            history = [
-                {"role": "system", "content": rendered.stable_prefix},
-                {
-                    "role": "user",
-                    "content": rendered.dynamic_suffix or "No run context items this turn.",
-                },
-            ]
+            history = self._opening_history(context, rendered)
             self._conversations[context.run_id] = history
-            self._mark_preserved(context.run_id, history[1], context.items)
         else:
             self._append_turn_delta(context, history, new_items)
             if any(str(item.item_id).endswith(_VERIFICATION_SUFFIXES) for item in new_items):
@@ -1015,19 +1453,6 @@ class OllamaModel:
 
     def _preserved_text(self, run_id: RunId) -> str:
         return "\n".join(delimited(item) for item in self._preserved_items.get(run_id, {}).values())
-
-    @staticmethod
-    def _stub_observation(messages: list[dict[str, object]], index: int) -> None:
-        original = str(messages[index].get("content", ""))
-        shortened = checkpoint_stub(original)
-        messages[index]["content"] = shortened
-        if shortened != original:
-            previous = next(
-                (m for m in reversed(messages[:index]) if m.get("role") == "assistant"), None
-            )
-            if previous is not None:
-                previous["content"] = ""
-                previous.pop("thinking", None)
 
     def _correction_role(self) -> str:
         """Runtime-owned corrections; in exact replay a mid-conversation system message.

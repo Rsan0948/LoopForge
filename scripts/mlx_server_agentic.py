@@ -22,12 +22,104 @@ tool call (about 5.5 minutes lost). Ollama has no equivalent control.
 """
 
 import json
+import logging
+import select
+import socket
 import sys
+import time
+from contextvars import ContextVar
 from pathlib import Path
 
 import mlx.core as mx
 from mlx_lm import server
 from mlx_lm.models import cache
+
+# The HTTP handler and its response iterator run on the same request thread.
+# Reuse upstream's per-request stop flag; no new endpoint or watcher thread.
+_request_handler = ContextVar("mlx_request_handler", default=None)
+_upstream_post = server.APIHandler.do_POST
+_upstream_generate = server.ResponseGenerator.generate
+
+
+def _request_post(self):
+    token = _request_handler.set(self)
+    try:
+        return _upstream_post(self)
+    finally:
+        _request_handler.reset(token)
+
+
+def _client_disconnected(handler):
+    if handler is None:
+        return False
+    connection = handler.connection
+    try:
+        readable, _, _ = select.select([connection], [], [], 0)
+        return bool(readable) and connection.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+def _request_generate(self, request, generation_args, progress_callback=None):
+    handler = _request_handler.get()
+    started = time.monotonic()
+    context = None
+    first_token = None
+    generated = 0
+
+    def check_connection():
+        if _client_disconnected(handler):
+            if context is not None:
+                context.stop()
+            msg = "MLX client disconnected"
+            raise ConnectionAbortedError(msg)
+
+    def progress(processed, total):
+        check_connection()
+        if progress_callback is not None:
+            progress_callback(processed, total)
+
+    context, responses = _upstream_generate(
+        self, request, generation_args, progress_callback=progress
+    )
+
+    def measured():
+        nonlocal first_token, generated
+        try:
+            for response in responses:
+                check_connection()
+                if first_token is None:
+                    first_token = time.monotonic()
+                generated += 1
+                yield response
+        finally:
+            context.stop()
+            finished = time.monotonic()
+            logging.getLogger(__name__).info(
+                "MLX request metrics %s",
+                json.dumps(
+                    {
+                        "request_id": getattr(handler, "request_id", None),
+                        "request_seconds": finished - started,
+                        "time_to_first_token_seconds": (
+                            first_token - started if first_token is not None else None
+                        ),
+                        "decode_seconds_after_first_token": (
+                            finished - first_token if first_token is not None else None
+                        ),
+                        "generated_tokens": generated,
+                        "prompt_tokens": len(context.prompt),
+                        "cached_prompt_tokens": context.prompt_cache_count,
+                        "client_disconnected": _client_disconnected(handler),
+                    }
+                ),
+            )
+
+    return context, measured()
+
+
+server.APIHandler.do_POST = _request_post
+server.ResponseGenerator.generate = _request_generate
 
 _upstream_tokenize = server.ResponseGenerator._tokenize
 _TAIL_WINDOW = 11  # upstream's thinking-tail search window

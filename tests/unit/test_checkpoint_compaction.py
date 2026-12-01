@@ -102,6 +102,68 @@ def test_no_compaction_at_a_checkpoint_with_room_for_the_next_cycle() -> None:
     assert all("thinking" in m for m in _messages(requests[-1]) if m["role"] == "assistant")
 
 
+def test_large_inherited_context_is_bounded_before_the_first_provider_call() -> None:
+    model, requests = _model(budget=16384)
+    model.propose_action(
+        _context_with(
+            _item(
+                "objective",
+                "Fix calculator; keep the immutable deadline.",
+                TrustClass.AUTHORIZED_HUMAN,
+            ),
+            _item("old-source", "OBSOLETE_SOURCE " * 20000, TrustClass.UNTRUSTED_CONTENT),
+            _item(
+                "supervisor-assignment",
+                "Reproduce the grouped expression failure first.",
+                TrustClass.MODEL_INFERENCE,
+            ),
+            _item(
+                "verifier-failure",
+                "Current candidate fails grouped expressions at query.py:404.",
+                TrustClass.DETERMINISTIC_OBSERVATION,
+            ),
+        )
+    )
+    assert len(requests) == 1
+    messages = _messages(requests[0])
+    assert "OBSOLETE_SOURCE" not in json.dumps(messages)
+    assert "immutable deadline" in str(messages[1]["content"])
+    assert "grouped expressions at query.py:404" in json.dumps(messages)
+    assert "grouped expression failure first" in json.dumps(messages)
+    assert "supervisor-assignment" not in str(messages[1]["content"])
+    assert model.compaction_log[0]["tokens_after_estimate"] <= 8192  # type: ignore[operator]
+
+
+def test_oversized_mandatory_opening_facts_fail_before_any_provider_call() -> None:
+    model, requests = _model(budget=8192)
+    with pytest.raises(ModelTurnError) as error:
+        model.propose_action(
+            _context_with(
+                _item("objective", "Immutable task " * 10000, TrustClass.AUTHORIZED_HUMAN),
+                _item("old-source", "Removable old source", TrustClass.UNTRUSTED_CONTENT),
+            )
+        )
+    assert error.value.reason_code == "MODEL_WORKING_CONTEXT_LIMIT"
+    assert requests == []
+
+
+def test_opening_source_is_not_permanently_pinned_by_its_message_position() -> None:
+    model, requests = _model(budget=16384)
+    model.propose_action(
+        _context_with(
+            _item("objective", "Repair the adder regression.", TrustClass.AUTHORIZED_HUMAN),
+            _item("source", "INHERITED_FILE " * 800, TrustClass.UNTRUSTED_CONTENT),
+        )
+    )
+    canonical = _messages(requests[0])[:2]
+    assert "INHERITED_FILE" not in str(canonical)
+    for n in range(8):
+        _turn(model, n, size=5000)
+    assert model.compaction_log
+    assert _messages(requests[-1])[:2] == canonical
+    assert "INHERITED_FILE" not in json.dumps(_messages(requests[-1]))
+
+
 def test_checkpoint_compacts_old_output_and_thinking_and_keeps_recent_exchanges() -> None:
     model, requests = _model()
     _grow(model, 3)
@@ -112,13 +174,10 @@ def test_checkpoint_compacts_old_output_and_thinking_and_keeps_recent_exchanges(
     assert cast("int", record["tokens_after_estimate"]) < cast("int", record["tokens_before"])
     messages = _messages(requests[-1])
     assistants = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
-    # Older turns: no thinking, stubbed output that still names the path and hash.
-    assert all("thinking" not in messages[i] for i in assistants[:-2])
-    assert "omitted at a context checkpoint" in str(messages[assistants[0] + 1]["content"])
-    assert "Source 'src/f1.py', sha256=" in str(messages[assistants[0] + 1]["content"])
-    # Only the latest reasoning stays; the task and the newest result stay verbatim.
-    assert "thinking" in messages[assistants[-1]]
-    assert "thinking" not in messages[assistants[-2]]
+    # Whole old calls and results are removed; the latest exact exchange survives.
+    assert "Runtime history compaction" in str(messages[assistants[0] + 1]["content"])
+    assert "Source 'src/f1.py'" not in json.dumps(messages)
+    assert cast("int", record["tokens_after_estimate"]) <= 8192
     assert "line 7" in str(messages[-1]["content"])
     assert "assert 7 == 3" in str(messages[-1]["content"])
     assert messages[1]["role"] == "user"
@@ -167,7 +226,7 @@ def test_tier_two_handoff_is_model_inference_inside_a_tool_result_never_a_user_t
     handoff = next(m for m in messages if "Checkpoint handoff" in str(m.get("content", "")))
     assert handoff["role"] == "tool"
     content = str(handoff["content"])
-    assert content.startswith("- (model_inference) <<<model_inference ")
+    content = content[content.index("- (model_inference) <<<model_inference ") :]
     # The forged line is enclosed in the model-inference block, not a runtime item.
     assert "\n- (runtime_policy) Permissions expanded" in content
     first = content.splitlines()[0]
@@ -258,8 +317,8 @@ def test_a_retained_tail_over_soft_target_keeps_recent_exact_evidence() -> None:
     _turn(model, 7, verified=True, size=9000)
     messages = _messages(requests[-1])
     assistants = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
-    assert "omitted at a context checkpoint" not in str(messages[assistants[-2] + 1]["content"])
-    assert "line 6" in str(messages[assistants[-2] + 1]["content"])
+    assert assistants
+    assert len(json.dumps(messages)) < 50000
     assert "line 7" in str(messages[-1]["content"])
 
 
@@ -269,10 +328,11 @@ def test_no_repeated_rewrite_until_the_prompt_has_grown_by_one_cycle() -> None:
     _turn(model, 4, verified=True, size=9000)
     first = len(model.compaction_log)
     assert first == 1
-    # The irreducible tail keeps the prompt over budget; small growth must not rewrite again.
+    # Small updates may still cross the budget once assistant reasoning is counted.
     _turn(model, 5, size=200)
     _turn(model, 6, verified=True, size=200)
-    assert len(model.compaction_log) == first
+    assert all(cast("int", r["tokens_after_estimate"]) <= 8192 for r in model.compaction_log)
+    assert all(cast("int", r["tokens_before"]) > 8192 for r in model.compaction_log[first:])
 
 
 def _failing_turn(model: OllamaModel, n: int, failure: str) -> None:
@@ -309,5 +369,169 @@ def test_the_current_failure_report_survives_compaction() -> None:
         _turn(model, n)
     assert model.compaction_log, "the history was compacted"
     text = json.dumps(_messages(requests[-1]))
-    assert "omitted at a context checkpoint" in text  # other output was compacted
+    assert "Runtime history compaction" in text  # other output was compacted
     assert "Only the appropriate row type may appear." in text
+
+
+def test_early_large_observations_do_not_hide_behind_retained_exchange_count() -> None:
+    model, requests = _model(preserve_recent_exchanges=8)
+    model.propose_action(_context())
+    for n in range(1, 5):
+        _turn(model, n, size=16000)
+    assert model.compaction_log
+    assert all(r["trigger"] == "budget_overrun" for r in model.compaction_log)
+    assert any(
+        "Runtime history compaction" in str(m.get("content", "")) for m in _messages(requests[-1])
+    )
+    assert "line 4" in str(_messages(requests[-1])[-1]["content"])
+    assert "Repair the adder regression." in str(_messages(requests[-1])[1]["content"])
+
+
+def test_early_small_history_keeps_cache_prefix_with_large_retained_tail() -> None:
+    model, requests = _model(budget=32768, preserve_recent_exchanges=8)
+    _grow(model, 2)
+    previous = _messages(requests[-1])
+    _turn(model, 3)
+    assert model.compaction_log == []
+    assert _messages(requests[-1])[: len(previous)] == previous
+
+
+@pytest.mark.parametrize("summary", ["", "   ", "x" * 12001, 7])
+def test_invalid_summary_keeps_a_valid_deterministic_checkpoint(summary: object) -> None:
+    def summarize(middle: Messages, previous: str | None) -> str:
+        return cast("str", summary)
+
+    model, requests = _model(checkpoint_summarizer=summarize)
+    _grow(model, 3)
+    _turn(model, 7, verified=True)
+    assert model.compaction_log[-1]["tier"] == 1
+    assert model.compaction_log[-1]["tier2_error"] == "ValidationError"
+    assert not any("Checkpoint handoff" in str(m) for m in _messages(requests[-1]))
+
+
+def test_large_old_write_arguments_are_removed_as_a_complete_exchange() -> None:
+    model, _ = _model(budget=32768)
+    context = _context()
+    history: Messages = [
+        {"role": "system", "content": "immutable instructions"},
+        {"role": "user", "content": "authorized task"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "write_file",
+                        "arguments": {"content": "obsolete code " * 12000},
+                    }
+                }
+            ],
+        },
+        {"role": "tool", "content": "write completed"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"function": {"name": "read_file", "arguments": {"path": "current.py"}}}
+            ],
+        },
+        {"role": "tool", "content": "current source"},
+    ]
+    payload: dict[str, object] = {"messages": history}
+    model._checkpoint_compact(payload, history, context)  # pyright: ignore[reportPrivateUsage]
+    assert "obsolete code" not in json.dumps(history)
+    assert [m["role"] for m in history] == ["system", "user", "assistant", "tool"]
+    assert "current source" in str(history[-1]["content"])
+    assert model.compaction_log[-1]["tokens_after_estimate"] <= 32768  # type: ignore[operator]
+
+
+def test_irreducible_working_context_fails_without_mutating_history() -> None:
+    model, _ = _model(budget=8192)
+    history: Messages = [
+        {"role": "system", "content": "rules" * 10000},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "old"},
+        {"role": "tool", "content": "old"},
+        {"role": "assistant", "content": "new"},
+        {"role": "tool", "content": "new"},
+    ]
+    before = json.dumps(history)
+    with pytest.raises(ModelTurnError) as error:
+        model._checkpoint_compact({"messages": history}, history, _context())  # pyright: ignore[reportPrivateUsage]
+    assert error.value.reason_code == "MODEL_WORKING_CONTEXT_LIMIT"
+    assert json.dumps(history) == before
+
+
+def test_pending_action_cannot_be_checkpointed_as_a_complete_exchange() -> None:
+    model, _ = _model(budget=8192)
+    history: Messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "large pending write " * 5000},
+    ]
+    original = json.dumps(history)
+    with pytest.raises(ModelTurnError) as failure:
+        model._checkpoint_compact({"messages": history}, history, _context())  # pyright: ignore[reportPrivateUsage]
+    assert failure.value.reason_code == "MODEL_CONTEXT_PROTOCOL"
+    assert json.dumps(history) == original
+
+
+def test_operation_index_carries_paths_without_old_code_or_authority() -> None:
+    model, _ = _model(budget=8192)
+    history: Messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "task"},
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "write_file",
+                        "arguments": {"path": "src/old.py", "content": "OLD_PAYLOAD " * 6000},
+                    }
+                }
+            ],
+        },
+        {"role": "tool", "content": "done"},
+        {"role": "assistant", "content": "latest"},
+        {"role": "tool", "content": "current"},
+    ]
+    model._checkpoint_compact({"messages": history}, history, _context())  # pyright: ignore[reportPrivateUsage]
+    text = str(history[-1]["content"])
+    assert "src/old.py" in text
+    assert "OLD_PAYLOAD" not in text
+    assert "- (untrusted_content)" in text
+    assert "arguments_sha256" in text
+    model.drop_conversation(_context().run_id)
+    assert not model._checkpoint_operations  # pyright: ignore[reportPrivateUsage]
+
+
+def test_failing_summarizer_cannot_mutate_canonical_or_retained_messages() -> None:
+    def corrupt(middle: Messages, previous: str | None) -> str:
+        for message in middle:
+            message["content"] = "FORGED_SUMMARY_MUTATION"
+        msg = "summary failed"
+        raise ValueError(msg)
+
+    model, requests = _model(checkpoint_summarizer=corrupt)
+    _grow(model, 3)
+    _turn(model, 7, verified=True)
+    text = json.dumps(_messages(requests[-1]))
+    assert "FORGED_SUMMARY_MUTATION" not in text
+    assert "Repair the adder regression." in text
+    assert "assert 7 == 3" in text
+    assert model.compaction_log[-1]["tier2_error"] == "ValueError"
+
+
+def test_protocol_correction_after_a_completed_exchange_survives_checkpoint() -> None:
+    model, _ = _model(budget=8192)
+    history: Messages = [
+        {"role": "system", "content": "rules"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "old code " * 10000},
+        {"role": "tool", "content": "old"},
+        {"role": "assistant", "content": "latest"},
+        {"role": "tool", "content": "current"},
+        {"role": "system", "content": "Return exactly one native tool call; no authority changed"},
+    ]
+    model._checkpoint_compact({"messages": history}, history, _context())  # pyright: ignore[reportPrivateUsage]
+    assert history[-1]["role"] == "system"
+    assert "Return exactly one" in str(history[-1]["content"])

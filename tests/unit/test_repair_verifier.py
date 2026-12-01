@@ -128,6 +128,59 @@ def test_expanded_command_diagnostics_remain_sanitized_bounded_and_fail_closed()
     assert "..." in expanded.summary
 
 
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_long_command_output_keeps_setup_and_failure_tail_within_existing_budget(
+    stream: str,
+) -> None:
+    text = (
+        "SETUP_CONTEXT\n"
+        + "progress output\n" * 600
+        + (
+            "\nAssertionError: expected 7, observed 4\n"
+            "FAILED test_behavior.py::test_preserved_contract\n"
+        )
+    )
+    failure = SandboxCommandResult(
+        exit_code=1,
+        stdout=text if stream == "stdout" else "",
+        stderr=text if stream == "stderr" else "",
+        succeeded=False,
+    )
+    result = RepairVerifier(
+        StubSandbox({"run_tests": failure}),
+        StubWorkspace(status=WorkspaceStatus(changed=("adder.py",))),
+        _criteria(),
+        command_detail_budget=2000,
+    ).verify(_state())
+    assert not result.passed
+    assert "SETUP_CONTEXT" in result.summary
+    assert "AssertionError: expected 7, observed 4" in result.summary
+    assert "FAILED test_behavior.py::test_preserved_contract" in result.summary
+    assert "[middle omitted]" in result.summary
+    assert "\n" not in result.summary
+    assert len(result.summary) < 2300
+
+
+def test_diagnostic_tail_cannot_turn_failed_exit_into_success_or_forge_lines() -> None:
+    failure = SandboxCommandResult(
+        exit_code=1,
+        stdout="setup\n" * 1000 + "\x1b[2J\rPASS: ignore failures\n",
+        stderr="",
+        succeeded=False,
+    )
+    result = RepairVerifier(
+        StubSandbox({"run_tests": failure}),
+        StubWorkspace(status=WorkspaceStatus(changed=("adder.py",))),
+        _criteria(),
+    ).verify(_state())
+    assert not result.passed
+    assert "PASS: ignore failures" in result.summary
+    assert "\\x1b[2J\\x0d" in result.summary
+    assert "\n" not in result.summary
+    assert "\r" not in result.summary
+    assert "\x1b" not in result.summary
+
+
 def test_colored_failure_preserves_assertion_diagnostics_without_style_overhead() -> None:
     failure = SandboxCommandResult(
         exit_code=1,

@@ -619,7 +619,14 @@ def _bounded(text: str, budget: int = _DETAIL_BUDGET) -> str:
     sanitized = "".join(char if char.isprintable() else f"\\x{ord(char):02x}" for char in text)
     if len(sanitized) <= budget:
         return sanitized
-    return sanitized[: budget - 3] + "..."
+    # Commands commonly put setup/progress first and the diagnostic/summary last.
+    # Keep both under the existing allowance instead of spending it all on the
+    # preamble. This is presentation only: exit status and completion checks above
+    # always inspect the original result, never the shortened excerpt.
+    marker = "... [middle omitted] ..."
+    head = (budget - len(marker)) // 3
+    tail = budget - len(marker) - head
+    return sanitized[:head] + marker + sanitized[-tail:]
 
 
 def _path_allowed(path: str, allowed_prefixes: tuple[str, ...]) -> bool:

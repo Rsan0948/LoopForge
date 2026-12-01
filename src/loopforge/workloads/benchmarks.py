@@ -51,7 +51,8 @@ import json
 import sys
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final
+from types import FunctionType
+from typing import Final, cast
 
 from loopforge.domain.benchmarks import (
     BenchmarkCategory,
@@ -1782,10 +1783,12 @@ def _canonical_binding(binding: BenchmarkTaskBinding) -> dict[str, object]:
         # deterministic for these module-level code-owned callables.
         "checks": [
             {
-                "name": f"{check.__module__}.{check.__qualname__}",
+                "name": f"{check.__module__}.{cast(FunctionType, check).__qualname__}",
                 "source": inspect.getsource(check),
             }
-            for check in sorted(binding.checks, key=lambda c: (c.__module__, c.__qualname__))
+            for check in sorted(
+                binding.checks, key=lambda c: (c.__module__, cast(FunctionType, c).__qualname__)
+            )
         ],
         "task": _canonical_task(binding.task),
     }

@@ -71,6 +71,8 @@ class ProviderRequestTracker:
         parsed = cast("dict[str, object]", data)
         fields = {
             "model",
+            "engine",
+            "response_id",
             "load_duration",
             "prompt_eval_duration",
             "eval_duration",
@@ -82,7 +84,9 @@ class ProviderRequestTracker:
         metrics: dict[str, object] = {}
         for key in fields:
             value = parsed.get(key)
-            if (key == "model" and isinstance(value, str)) or (type(value) is int and value >= 0):
+            if (key in {"model", "engine", "response_id"} and isinstance(value, str)) or (
+                type(value) is int and value >= 0
+            ):
                 metrics[key] = value
         duration, count = metrics.get("eval_duration"), metrics.get("eval_count")
         if isinstance(duration, int) and duration > 0 and isinstance(count, int):

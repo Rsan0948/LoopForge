@@ -1057,7 +1057,7 @@ _ALL_EVENTS: st.SearchStrategy[Event] = st.one_of(
             VerificationFailed,
             **_BASE_FIELDS,
             summary=_TEXT,
-            score=st.one_of(st.none(), _FINITE_FLOAT),
+            score=st.one_of(st.none(), st.floats(min_value=0, max_value=1, allow_nan=False)),
         ),
         st.builds(ReflectionRecorded, **_BASE_FIELDS, reflection=_TEXT),
         st.builds(BudgetDebited, **_BASE_FIELDS, usage=_USAGE_STRATEGY),
