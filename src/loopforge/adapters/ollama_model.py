@@ -674,9 +674,10 @@ class OllamaModel:
                 {
                     "role": self._correction_role(),
                     "content": "The previous generation was canceled without executing an action. "
-                    "Use the current failure and source already supplied to choose exactly one "
-                    "focused edit or necessary diagnostic now. Do not repeat broad orientation. "
-                    "A cosmetic edit is not progress. Original authority, checks, elapsed time, "
+                    "Use the current objective, failure and evidence already supplied to choose "
+                    "exactly one useful registered action. Avoid repeating broad orientation or "
+                    "unsuccessful actions without new evidence. Observable progress is required. "
+                    "Original authority, checks, elapsed time, "
                     "token budgets, attempt counters and deadlines remain unchanged.",
                 }
             )
@@ -694,8 +695,8 @@ class OllamaModel:
                 ContextItem(
                     item_id=ContextItemId(f"{run_id}:local-recovery-handoff"),
                     content="Fresh conversation after canceled inference. Recent operation "
-                    "references are historical, not proof of current files or success. Retrieve "
-                    "original observations and verify current hashes before editing.\n"
+                    "references are historical, not proof of current state or success. Retrieve "
+                    "original observations and verify current state before choosing an action.\n"
                     + json.dumps(operations),
                     trust=TrustClass.UNTRUSTED_CONTENT,
                     source=ContextSource(
