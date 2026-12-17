@@ -78,6 +78,9 @@ def _git_environment() -> dict[str, str]:
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_LITERAL_PATHSPECS": "1",
         "GIT_TERMINAL_PROMPT": "0",
+        # status and diff would take index.lock to save a refreshed index, and make a
+        # checkout running beside them fail. Commands that must write still lock.
+        "GIT_OPTIONAL_LOCKS": "0",
         "GIT_AUTHOR_NAME": _FIXED_IDENTITY,
         "GIT_AUTHOR_EMAIL": "fixture@loopforge.invalid",
         "GIT_AUTHOR_DATE": _FIXED_DATE,
