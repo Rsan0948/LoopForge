@@ -39,6 +39,60 @@ from mlx_lm.models import cache
 _request_handler = ContextVar("mlx_request_handler", default=None)
 _upstream_post = server.APIHandler.do_POST
 _upstream_generate = server.ResponseGenerator.generate
+# One JSON line per finished request (summarize with scripts/mlx_stats.py).
+_STATS_PATH = Path(__file__).resolve().parents[1] / ".loopforge/mlx-lab/artifacts/mlx-stats.jsonl"
+
+
+def _request_stats(  # noqa: PLR0913, PLR0917 - every timing input stays explicit
+    started, progress, first_token, last_token, finished, generated, prompt_tokens, cached_tokens
+):
+    """Per-request throughput from monotonic timestamps; None where not measurable.
+
+    progress: [(time, processed, total)] prefill progress events in arrival order.
+    Prefill speed is measured between the first and last distinct progress readings
+    (one per prefill chunk), so it excludes queueing behind other requests and the
+    prompt-cache hit. A prompt that fits in one chunk has a single reading: its
+    prefill speed and queue time are reported as None rather than guessed.
+    Decode speed counts the tokens after the first one over first->last token time.
+    """
+    prefill_tokens = max(0, prompt_tokens - max(0, cached_tokens))
+    readings = []
+    for at, processed, _total in progress:
+        if not readings or processed > readings[-1][1]:
+            readings.append((at, processed))
+    prefill_tps = prefill_seconds = queue_seconds = None
+    if len(readings) >= 2 and readings[-1][0] > readings[0][0]:
+        prefill_tps = (readings[-1][1] - readings[0][1]) / (readings[-1][0] - readings[0][0])
+        if prefill_tps > 0 and first_token is not None:
+            prefill_seconds = prefill_tokens / prefill_tps
+            queue_seconds = max(0.0, (first_token - started) - prefill_seconds)
+    decode_seconds = decode_tps = None
+    if first_token is not None and last_token is not None and generated >= 2:
+        decode_seconds = last_token - first_token
+        if decode_seconds > 0:
+            decode_tps = (generated - 1) / decode_seconds
+    return {
+        "prompt_tokens": prompt_tokens,
+        "cached_prompt_tokens": cached_tokens,
+        "prefill_tokens": prefill_tokens,
+        "generated_tokens": generated,
+        "queue_seconds": queue_seconds,
+        "prefill_seconds": prefill_seconds,
+        "prefill_tokens_per_second": prefill_tps,
+        "time_to_first_token_seconds": first_token - started if first_token is not None else None,
+        "decode_seconds": decode_seconds,
+        "decode_tokens_per_second": decode_tps,
+        "request_seconds": finished - started,
+    }
+
+
+def _write_stats(record):
+    try:
+        _STATS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with _STATS_PATH.open("a") as stats_file:
+            stats_file.write(json.dumps(record) + "\n")
+    except OSError as exc:
+        logging.getLogger(__name__).warning("MLX stats not written: %s", exc)
 
 
 def _request_post(self):
@@ -65,7 +119,9 @@ def _request_generate(self, request, generation_args, progress_callback=None):
     started = time.monotonic()
     context = None
     first_token = None
+    last_token = None
     generated = 0
+    progress_events = []
 
     def check_connection():
         if _client_disconnected(handler):
@@ -75,6 +131,7 @@ def _request_generate(self, request, generation_args, progress_callback=None):
             raise ConnectionAbortedError(msg)
 
     def progress(processed, total):
+        progress_events.append((time.monotonic(), processed, total))
         check_connection()
         if progress_callback is not None:
             progress_callback(processed, total)
@@ -84,36 +141,35 @@ def _request_generate(self, request, generation_args, progress_callback=None):
     )
 
     def measured():
-        nonlocal first_token, generated
+        nonlocal first_token, last_token, generated
         try:
             for response in responses:
-                check_connection()
+                last_token = time.monotonic()
                 if first_token is None:
-                    first_token = time.monotonic()
+                    first_token = last_token
                 generated += 1
+                check_connection()
                 yield response
         finally:
             context.stop()
             finished = time.monotonic()
-            logging.getLogger(__name__).info(
-                "MLX request metrics %s",
-                json.dumps(
-                    {
-                        "request_id": getattr(handler, "request_id", None),
-                        "request_seconds": finished - started,
-                        "time_to_first_token_seconds": (
-                            first_token - started if first_token is not None else None
-                        ),
-                        "decode_seconds_after_first_token": (
-                            finished - first_token if first_token is not None else None
-                        ),
-                        "generated_tokens": generated,
-                        "prompt_tokens": len(context.prompt),
-                        "cached_prompt_tokens": context.prompt_cache_count,
-                        "client_disconnected": _client_disconnected(handler),
-                    }
+            record = {
+                "time_unix": time.time(),
+                "request_id": getattr(handler, "request_id", None),
+                **_request_stats(
+                    started,
+                    progress_events,
+                    first_token,
+                    last_token,
+                    finished,
+                    generated,
+                    len(context.prompt),
+                    context.prompt_cache_count,
                 ),
-            )
+                "client_disconnected": _client_disconnected(handler),
+            }
+            logging.getLogger(__name__).info("MLX request metrics %s", json.dumps(record))
+            _write_stats(record)
 
     return context, measured()
 
