@@ -291,6 +291,44 @@ def _fetch_nearest_cache(self, model, tokens):
 
 
 cache.LRUPromptCache.fetch_nearest_cache = _fetch_nearest_cache
+
+
+def _deferred(name):
+    """An ArraysCache counter whose per-token steps are summed as a Python int until read."""
+    raw, pending = f"_raw_{name}", f"_pending_{name}"
+
+    def read(self):
+        value = getattr(self, raw, None)
+        steps = getattr(self, pending, 0)
+        if value is not None and steps:
+            value -= steps
+            setattr(self, raw, value)
+            setattr(self, pending, 0)
+        return value
+
+    def write(self, value):
+        setattr(self, raw, value)
+        setattr(self, pending, 0)
+
+    return property(read, write)
+
+
+def _advance(self, n):
+    """Fix mlx-lm #1845 (open on 2026-12-16): a long answer kills the generation thread.
+
+    Upstream subtracts from a lazy array on every token, but only the first recurrent
+    layer's array is ever evaluated. Every other layer keeps one Metal buffer per token
+    until the process reaches the 499000-buffer limit: about 17,000 tokens into one
+    answer with this model's 30 recurrent layers. Remove once upstream fixes it.
+    """
+    for name in ("lengths", "left_padding"):
+        if getattr(self, f"_raw_{name}", None) is not None:
+            setattr(self, f"_pending_{name}", getattr(self, f"_pending_{name}", 0) + n)
+
+
+cache.ArraysCache.lengths = _deferred("lengths")
+cache.ArraysCache.left_padding = _deferred("left_padding")
+cache.ArraysCache.advance = _advance
 server.ResponseGenerator._tokenize = _tokenize
 server._make_logits_processors = _make_logits_processors
 
